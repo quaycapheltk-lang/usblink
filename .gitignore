@@ -1,0 +1,13 @@
+# Game APKs (copyrighted, never commit) and third-party tools
+apks/
+tools/
+# Build outputs
+host/*.o
+host/usblink-host
+android/build/
+android/*.apk
+android/*.idsig
+# Signing keys
+*.keystore
+*.jks
+__pycache__/

@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""usblink - dieu khien USBLink tu may tinh.
+
+  usblink start [game|android|desktop]   mo che do tren dien thoai (mac dinh: game)
+  usblink stop [--all]                   dung stream (--all: tat luon Waydroid)
+  usblink status                         trang thai
+  usblink logs                           xem log dich vu (Ctrl+C de thoat)
+  usblink install | uninstall            cai / go dich vu nen, lenh va menu ung dung
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+
+BASE = os.path.dirname(os.path.realpath(__file__))
+RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+CTL_SOCK = os.path.join(RUN_DIR, "usblink.sock")
+UNIT = "usblinkd.service"
+UNIT_PATH = os.path.expanduser(f"~/.config/systemd/user/{UNIT}")
+BIN_LINK = os.path.expanduser("~/.local/bin/usblink")
+APPS = os.path.expanduser("~/.local/share/applications")
+DESKTOP = {
+    "usblink-game": ("USBLink: Liên Quân trên điện thoại", "start game", "input-gaming"),
+    "usblink-android": ("USBLink: Android trên điện thoại", "start android", "phone"),
+    "usblink-desktop": ("USBLink: Màn hình PC trên điện thoại", "start desktop", "video-display"),
+    "usblink-stop": ("USBLink: Dừng", "stop", "process-stop"),
+}
+
+STATE_VI = {
+    "no_phone": "chưa cắm điện thoại",
+    "waiting_app": "đã cắm, chờ app USBLink trên điện thoại",
+    "menu": "đã kết nối, app đang ở menu",
+    "preparing": "đang chuẩn bị",
+    "streaming": "đang stream",
+}
+
+
+def ctl(req):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(CTL_SOCK)
+        s.sendall((json.dumps(req) + "\n").encode())
+        data = s.makefile().readline()
+        s.close()
+        return json.loads(data)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def notify(msg):
+    if not sys.stdout.isatty():
+        r = subprocess.run(["notify-send", "-a", "USBLink", "USBLink", msg],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if r.returncode != 0:  # broken libnotify: fall back to Hyprland's own notification
+            subprocess.run(["hyprctl", "notify", "-1", "5000", "rgb(88c0d0)", "USBLink: " + msg],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    print(msg)
+
+
+def need_daemon():
+    notify("Dịch vụ usblinkd chưa chạy. Chạy: usblink install (hoặc systemctl --user start usblinkd)")
+    sys.exit(1)
+
+
+def sh(*cmd, check=True, cwd=None):
+    print("+", " ".join(cmd))
+    return subprocess.run(cmd, check=check, cwd=cwd)
+
+
+def install():
+    sh("make", "-C", os.path.join(BASE, "host"))
+    if not os.path.exists(os.path.join(BASE, "android", "usblink-client.apk")):
+        sh("bash", os.path.join(BASE, "android", "build_apk.sh"))
+    os.makedirs(os.path.dirname(UNIT_PATH), exist_ok=True)
+    with open(UNIT_PATH, "w") as f:
+        f.write(f"""[Unit]
+Description=USBLink - stream man hinh sang dien thoai qua cap USB
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u {BASE}/usblinkd.py
+Restart=always
+RestartSec=2
+# Waydroid do usblink bat phai song sot khi dich vu khoi dong lai
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target
+""")
+    os.makedirs(os.path.dirname(BIN_LINK), exist_ok=True)
+    if os.path.islink(BIN_LINK) or os.path.exists(BIN_LINK):
+        os.remove(BIN_LINK)
+    os.symlink(os.path.join(BASE, "usblink"), BIN_LINK)
+    os.makedirs(APPS, exist_ok=True)
+    for fid, (name, args, icon) in DESKTOP.items():
+        with open(os.path.join(APPS, fid + ".desktop"), "w") as f:
+            f.write(f"[Desktop Entry]\nType=Application\nName={name}\nExec={BIN_LINK} {args}\n"
+                    f"Icon={icon}\nTerminal=false\nCategories=Utility;\n")
+    sh("systemctl", "--user", "daemon-reload")
+    sh("systemctl", "--user", "enable", UNIT)
+    sh("systemctl", "--user", "restart", UNIT)
+    print("Xong. Cắm điện thoại là app USBLink tự mở; hoặc chạy: usblink start game")
+
+
+def uninstall():
+    sh("systemctl", "--user", "disable", "--now", UNIT, check=False)
+    for p in [UNIT_PATH, BIN_LINK] + [os.path.join(APPS, f + ".desktop") for f in DESKTOP]:
+        if os.path.lexists(p):
+            os.remove(p)
+            print("- removed", p)
+    sh("systemctl", "--user", "daemon-reload", check=False)
+    print("Đã gỡ dịch vụ. App trên điện thoại: adb uninstall com.usblink.client")
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    if cmd == "start":
+        r = ctl({"cmd": "start", "mode": args[1] if len(args) > 1 else "game"}) or need_daemon()
+        notify(r["msg"])
+        sys.exit(0 if r["ok"] else 1)
+    elif cmd == "stop":
+        r = ctl({"cmd": "stop", "all": "--all" in args}) or need_daemon()
+        notify(r["msg"])
+    elif cmd == "status":
+        r = ctl({"cmd": "status"}) or need_daemon()
+        st = r["status"]
+        print(f"Trạng thái : {STATE_VI.get(st['state'], st['state'])}")
+        print(f"Điện thoại : {st['serial'] or '-'} ({st['adb_state'] or 'không thấy'})")
+        if st["state"] in ("preparing", "streaming"):
+            print(f"Chế độ     : {st['mode']}  màn hình: {st['output']}")
+        if st["phone"]:
+            p = st["phone"]
+            print(f"Màn điện thoại: {p['w']}x{p['h']} @{p['hz']}Hz")
+        if st["last_error"]:
+            print(f"Lỗi gần nhất: {st['last_error']}")
+        print(f"Cấu hình   : {st['config']}")
+    elif cmd == "logs":
+        os.execvp("journalctl", ["journalctl", "--user", "-u", UNIT, "-n", "60", "-f"])
+    elif cmd == "install":
+        install()
+    elif cmd == "uninstall":
+        uninstall()
+    else:
+        print(__doc__)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
